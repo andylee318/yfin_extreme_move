@@ -1236,6 +1236,52 @@ def fetch_previous_closes(stocks_tuple):
     return closes
 
 
+# Liquidity filter for the catalyst tables (same as the KY Indicator):
+#   price >= $20 and < $3000, and 50-day avg volume x latest close >= $20M
+LIQ_MIN_PRICE = 20
+LIQ_MAX_PRICE = 3000
+LIQ_MIN_DOLLAR_VOL_M = 20
+
+
+@st.cache_data(ttl=3600)
+def fetch_avg_dollar_volume_m(stocks_tuple):
+    """{ticker: 50-day avg volume x latest daily close, in $M} from daily bars.
+    The catalyst tables only run before the open / after the close, so these
+    daily bars are full regular sessions (no partial-day volume). Never raises."""
+    try:
+        raw = yf_download_batched(
+            list(stocks_tuple),
+            period="3mo", interval="1d",
+            progress=False, auto_adjust=False,
+        )
+    except Exception:
+        return {}
+    if raw is None or raw.empty:
+        return {}
+
+    out = {}
+    for ticker in stocks_tuple:
+        try:
+            df = pd.DataFrame({
+                "Close": raw["Close"][ticker],
+                "Volume": raw["Volume"][ticker],
+            }).dropna()
+            if len(df) < 50:
+                continue
+            avg_vol_50 = float(df["Volume"].iloc[-50:].mean())
+            out[ticker] = avg_vol_50 * float(df["Close"].iloc[-1]) / 1_000_000
+        except Exception:
+            continue
+    return out
+
+
+def _passes_liquidity(price, dollar_vol_m):
+    """True when price is $20..$3000 and 50-day avg dollar volume >= $20M."""
+    if price is None or dollar_vol_m is None:
+        return False
+    return LIQ_MIN_PRICE <= price < LIQ_MAX_PRICE and dollar_vol_m >= LIQ_MIN_DOLLAR_VOL_M
+
+
 @st.cache_data(ttl=3600)
 def fetch_finnhub_catalyst(ticker):
     """
@@ -1392,6 +1438,7 @@ def compute_premarket_movers(stocks_tuple, relative_threshold=5.0):
     """
     premarket_prices = fetch_premarket_prices(stocks_tuple)
     prev_closes = fetch_previous_closes(stocks_tuple)
+    dollar_vol_m = fetch_avg_dollar_volume_m(stocks_tuple)
 
     if not premarket_prices or not prev_closes:
         return pd.DataFrame()
@@ -1409,8 +1456,8 @@ def compute_premarket_movers(stocks_tuple, relative_threshold=5.0):
         if pm_price is None or prev_close is None or prev_close == 0:
             continue
 
-        # Exclude stocks below $20 (consistent with the rest of the dashboard's price filter)
-        if prev_close < 20:
+        # Liquidity filter: price $20..$3000 and 50-day avg dollar volume >= $20M
+        if not _passes_liquidity(prev_close, dollar_vol_m.get(ticker)):
             continue
 
         pct_change = (pm_price - prev_close) / prev_close * 100
@@ -1566,13 +1613,15 @@ def pm2_compute_movers(stocks_tuple, relative_threshold=3.0, min_ext_volume=50_0
     snap = pm2_fetch_snapshot(stocks_tuple)
     if not snap:
         return pd.DataFrame()
+    dollar_vol_m = fetch_avg_dollar_volume_m(stocks_tuple)
     spy = snap.get("SPY")
     spy_pct = ((spy["last"] / spy["reg_close"] - 1) * 100) if spy and spy["reg_close"] else None
 
     rows = []
     for t in stocks_tuple:
         s = snap.get(t)
-        if not s or s["reg_close"] < 20:
+        # Liquidity filter: price $20..$3000 and 50-day avg dollar volume >= $20M
+        if not s or not _passes_liquidity(s["reg_close"], dollar_vol_m.get(t)):
             continue
         pct = (s["last"] / s["reg_close"] - 1) * 100
         move = abs(pct - spy_pct) if spy_pct is not None else abs(pct)
