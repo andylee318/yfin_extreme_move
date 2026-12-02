@@ -647,6 +647,11 @@ LIME_STOCKS = [
     'XME', 'XRT', 'FOTO', 'SPY', 'QQQ', 'RSP'
 ]
 
+# Separate 10-ticker chart (left column, under the LIME chart)
+TEN_STOCKS = [
+    'XLE', 'XLK', 'XLY', 'XLB', 'XLF', 'XLI', 'XLC', 'XLU', 'XLV', 'XLP'
+]  # <-- replace with your 10 tickers
+
 LIME_STOCKS1 = [
     'IHF', 'CIBR', 'COPX', 'DRAM', 'GDX', 'IBIT', 'IGV', 'IHI', 'EWY',
     'IPAY', 'ITB', 'JETS', 'KRE', 'KWEB', 'LIT', 'MAGS',
@@ -1807,6 +1812,113 @@ def pm2_fetch_postmarket_pct(stocks_tuple):
             continue
     return out
 
+@st.cache_data(ttl=900)
+def download_ten_stocks_data(stocks_tuple):
+    """Own fetch for TEN_STOCKS. Does NOT write to session_state, so the sidebar
+    NaN counter and the LIME data are untouched."""
+    try:
+        raw = yf_download_batched(list(stocks_tuple), period="5d", interval="1d",
+                                  progress=False, auto_adjust=True)
+    except Exception:
+        return {}
+    if raw is None or raw.empty:
+        return {}
+    out = {}
+    for t in stocks_tuple:
+        try:
+            df = pd.DataFrame({
+                'Open':  raw['Open'][t],
+                'Close': raw['Close'][t],
+            }).dropna()
+            if not df.empty:
+                out[t] = df
+        except Exception:
+            continue
+    return out
+
+def build_ten_open_chart(tickers):
+    """Same look and logic as the LIME 'SINCE OPEN / PRE-MARKET / POST-MARKET'
+    chart, but only for `tickers`. Returns (html, svg_height), or (None, 0)."""
+    tickers = list(dict.fromkeys(tickers))
+    rows = []
+    is_pre = is_post = False
+
+    if _in_premarket_scan_window():
+        _pm = pm2_fetch_premarket_pct(tuple(tickers))
+        rows = [{"sym": s, "pct_open": round(_pm[s], 2)} for s in tickers if s in _pm]
+        is_pre = bool(rows)
+    elif pm2_in_post_window():
+        _pom = pm2_fetch_postmarket_pct(tuple(tickers))
+        rows = [{"sym": s, "pct_open": round(_pom[s], 2)} for s in tickers if s in _pom]
+        is_post = bool(rows)
+
+    if not is_pre and not is_post:
+        rows = []
+        dfs = download_ten_stocks_data(tuple(tickers))
+        for sym in tickers:
+            df_sym = dfs.get(sym)
+            if df_sym is None or len(df_sym) < 1:
+                continue
+            o_today = df_sym['Open'].iloc[-1]
+            c_today = df_sym['Close'].iloc[-1]
+            if pd.isna(o_today) or pd.isna(c_today) or o_today == 0:
+                continue
+            rows.append({"sym": sym, "pct_open": round((c_today - o_today) / o_today * 100, 2)})
+
+    if not rows:
+        return None, 0
+
+    ROW_H, LABEL_W, BAR_MAX_PX = 21, 120, 175
+    COL_W, PADDING, FS, HEADER_H = LABEL_W + BAR_MAX_PX, 13, 13, 20
+
+    rows_sorted = sorted(rows, key=lambda x: -x["pct_open"])
+    max_abs = max(abs(r["pct_open"]) for r in rows_sorted) or 1
+    svg_w = COL_W + PADDING * 2
+    svg_h = len(rows_sorted) * ROW_H + PADDING * 2 + HEADER_H
+
+    mode = "PRE-MARKET" if is_pre else "POST-MARKET" if is_post else "SINCE OPEN"
+    header_html = (
+        f'<text x="{PADDING + LABEL_W // 2 + BAR_MAX_PX // 2}" '
+        f'y="{PADDING + 12}" font-size="10" font-family="Source Sans Pro,sans-serif" '
+        f'font-weight="700" fill="#888888" text-anchor="middle" letter-spacing="1">'
+        f'{mode} (10 TICKERS)</text>'
+    )
+
+    body = ""
+    for i, r in enumerate(rows_sorted):
+        pct, sym = r["pct_open"], r["sym"]
+        bw = max(int(abs(pct) / max_abs * BAR_MAX_PX), 2)
+        c = "#378ADD" if pct >= 0 else "#FF69B4"
+        y = PADDING + HEADER_H + i * ROW_H + ROW_H
+        label = f"+{pct:.2f}%" if pct >= 0 else f"{pct:.2f}%"
+        ticker_color = (
+            "#FFD700" if sym == "SPY"
+            else "#ADFF2F" if sym == "QQQ"
+            else "#FFD700" if sym == "RSP"
+            else "#cccccc"
+        )
+        body += (
+            f'<rect x="{PADDING}" y="{y - 7}" width="{LABEL_W + bw}" height="19" '
+            f'fill="transparent" style="cursor:pointer;"/>'
+            f'<rect x="{PADDING + LABEL_W}" y="{y - 4}" width="{bw}" height="11" rx="2" fill="{c}"/>'
+            f'<text x="{PADDING + 58}" y="{y + 4}" font-size="{FS}" '
+            f'font-family="Source Sans Pro,sans-serif" font-weight="600" fill="{c}" '
+            f'text-anchor="end">{label}</text>'
+            f'<text x="{PADDING + 62}" y="{y + 4}" font-size="{FS}" '
+            f'font-family="Source Sans Pro,sans-serif" font-weight="600" fill="{ticker_color}" '
+            f'text-anchor="start">{sym}</text>'
+        )
+
+    html_out = f"""
+    <div style="background:#0e1117; border-radius:6px;">
+    <svg xmlns="http://www.w3.org/2000/svg" width="{svg_w}" height="{svg_h}" style="display:block;">
+        {header_html}
+        {body}
+    </svg>
+    </div>
+    """
+    return html_out, svg_h
+
 # 3. Sidebar Inputs
 with st.sidebar:
     st.header("Settings")
@@ -2215,6 +2327,9 @@ if lime_perf_rows:
         col_open_chart, col_premarket = st.columns([2, 5])
         with col_open_chart:
             st.components.v1.html(open_html_out, height=OPEN_SVG_H + 24, scrolling=False)
+            _ten_html, _ten_h = build_ten_open_chart(TEN_STOCKS)   # NEW: separate 10-ticker chart
+            if _ten_html:
+                st.components.v1.html(_ten_html, height=_ten_h + 24, scrolling=False)
         with col_premarket:
             render_premarket_scanner()
             render_postmarket_scanner()
