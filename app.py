@@ -249,6 +249,10 @@ import base64
 from zoneinfo import ZoneInfo
 from plotly.subplots import make_subplots
 import html
+from pandas.tseries.holiday import (
+    AbstractHolidayCalendar, Holiday, nearest_workday, sunday_to_monday, GoodFriday,
+    USMartinLutherKingJr, USPresidentsDay, USMemorialDay, USLaborDay, USThanksgivingDay,
+)
 
 GITHUB_API = "https://api.github.com"
 
@@ -1177,68 +1181,263 @@ def render_pine_rs_table_html(rows, max_height):
 # ==============================================================================
 
 def _in_premarket_scan_window():
-    """True only between 8:30 AM and 9:00 AM US/Eastern."""
+    """True only between 8:30 and 9:30 AM US/Eastern on NYSE trading days."""
     now_et = datetime.datetime.now(ZoneInfo("America/New_York"))
+    if not is_trading_day(now_et.date()):
+        return False
     start = now_et.replace(hour=8, minute=30, second=0, microsecond=0)
     end   = now_et.replace(hour=9, minute=30, second=0, microsecond=0)
     return start <= now_et <= end
 
 
-@st.cache_data(ttl=3600)
-def fetch_premarket_prices(stocks_tuple):
-    """
-    Free/reliable premarket price fetch via yfinance intraday bars with
-    prepost=True. Returns {ticker: last_premarket_price}. Reuses the
-    shared batching helper already defined above to avoid the same
-    thread-explosion risk a raw yf.download() call has on large lists.
-    """
+# ----------------------------------------------------------------------------
+# PRE-MARKET DATA LAYER: every price is checked against the date it belongs to.
+# A vendor that silently lacks yesterday's daily bar must never make us fall
+# back to an older close.
+#   Previous close : Massive grouped daily -> Yahoo daily -> Finnhub quote
+#   Pre-market last: Yahoo 1-min bars      -> Alpaca (optional keys)
+# ----------------------------------------------------------------------------
+ET = ZoneInfo("America/New_York")
+PREV_CLOSE_TOLERANCE_PCT = 0.5   # Massive vs Yahoo previous close
+PREMARKET_TOLERANCE_PCT = 2.0    # Yahoo vs Alpaca pre-market price
+FINNHUB_MAX_FALLBACK_CALLS = 30  # free tier is 60 calls/min
+
+
+class _NYSEHolidays(AbstractHolidayCalendar):
+    """Regular NYSE full-day holidays. One-off closures are NOT included."""
+    rules = [
+        Holiday("NewYear", month=1, day=1, observance=sunday_to_monday),
+        USMartinLutherKingJr, USPresidentsDay, GoodFriday, USMemorialDay,
+        Holiday("Juneteenth", month=6, day=19, start_date="2022-06-19", observance=nearest_workday),
+        Holiday("Independence", month=7, day=4, observance=nearest_workday),
+        USLaborDay, USThanksgivingDay,
+        Holiday("Christmas", month=12, day=25, observance=nearest_workday),
+    ]
+
+
+def is_trading_day(day):
+    if day.weekday() >= 5:
+        return False
+    return len(_NYSEHolidays().holidays(start=day, end=day)) == 0
+
+
+def previous_session(day):
+    """Last NYSE trading date strictly before `day`."""
+    d = day - datetime.timedelta(days=1)
+    while not is_trading_day(d):
+        d -= datetime.timedelta(days=1)
+    return d
+
+
+def _secret(name):
     try:
-        raw = yf_download_batched(
-            list(stocks_tuple) + ["SPY"],
-            period="1d", interval="1m", prepost=True,
-            progress=False, auto_adjust=False,
-        )
+        return st.secrets.get(name)
     except Exception:
-        return {}
+        return None
 
+
+@st.cache_data(ttl=6 * 3600, show_spinner=False)
+def _massive_grouped_closes(session_iso, _key):
+    """One call returns every US stock's close for one date. Raises on failure,
+    so a failed call is never cached."""
+    r = requests.get(
+        f"https://api.massive.com/v2/aggs/grouped/locale/us/market/stocks/{session_iso}",
+        params={"adjusted": "true", "apiKey": _key}, timeout=20,
+    )
+    if r.status_code != 200:
+        raise RuntimeError(f"HTTP {r.status_code}")   # never echo the URL (it holds the key)
+    res = r.json().get("results") or []
+    if not res:
+        raise RuntimeError("empty result")
+    return {x["T"]: float(x["c"]) for x in res if x.get("c")}
+
+
+def _yahoo_closes_on(syms, session):
+    """Daily closes dated exactly `session`. Older bars are ignored."""
+    out = {}
+    try:
+        raw = yf_download_batched(syms, period="10d", interval="1d",
+                                  progress=False, auto_adjust=False)
+    except Exception:
+        return out
     if raw is None or raw.empty:
-        return {}
-
-    prices = {}
-    for ticker in list(stocks_tuple) + ["SPY"]:
+        return out
+    for t in syms:
         try:
-            close_series = raw['Close'][ticker].dropna()
-            if not close_series.empty:
-                prices[ticker] = float(close_series.iloc[-1])
+            c = raw["Close"][t].dropna()
+            c = c[[d.date() == session for d in c.index]]
+            if not c.empty:
+                out[t] = float(c.iloc[-1])
         except Exception:
             continue
-    return prices
+    return out
 
 
-@st.cache_data(ttl=3600)
-def fetch_previous_closes(stocks_tuple):
-    """Prior regular-session close per ticker, via daily bars (reliable, free)."""
+def _finnhub_close_on(sym, session, key):
+    """Finnhub /quote: decide from its timestamp which field is the `session` close."""
     try:
-        raw = yf_download_batched(
-            list(stocks_tuple) + ["SPY"],
-            period="5d", interval="1d",
-            progress=False, auto_adjust=False,
-        )
+        r = requests.get("https://finnhub.io/api/v1/quote",
+                         params={"symbol": sym.replace("-", "."), "token": key}, timeout=10)
+        r.raise_for_status()
+        q = r.json()
+        stamp = datetime.datetime.fromtimestamp(q["t"], ET).date()
+        if stamp == session and q.get("c"):
+            return float(q["c"])
+        if stamp > session and previous_session(stamp) == session and q.get("pc"):
+            return float(q["pc"])
     except Exception:
-        return {}
+        pass
+    return None
 
+
+def _yahoo_premarket(syms, today):
+    """Last 1-min print between 04:00 and 09:30 ET *today*."""
+    out = {}
+    try:
+        raw = yf_download_batched(syms, period="1d", interval="1m", prepost=True,
+                                  progress=False, auto_adjust=False)
+    except Exception:
+        return out
     if raw is None or raw.empty:
-        return {}
-
-    closes = {}
-    for ticker in list(stocks_tuple) + ["SPY"]:
+        return out
+    for t in syms:
         try:
-            close_series = raw['Close'][ticker].dropna()
-            if len(close_series) >= 1:
-                closes[ticker] = float(close_series.iloc[-1])
+            c = raw["Close"][t].dropna()
+            if c.empty:
+                continue
+            idx = c.index.tz_localize("UTC") if c.index.tz is None else c.index
+            et = idx.tz_convert(ET)
+            keep = [d == today and 240 <= h * 60 + m < 570
+                    for d, h, m in zip(et.date, et.hour, et.minute)]
+            c = c[keep]
+            if not c.empty:
+                out[t] = float(c.iloc[-1])
         except Exception:
             continue
-    return closes
+    return out
+
+
+def _alpaca_premarket(syms, today):
+    """Latest IEX trade, only if stamped today before 09:30 ET.
+    Returns (prices, error); error is None when every request succeeded."""
+    kid, secret = _secret("ALPACA_API_KEY_ID"), _secret("ALPACA_API_SECRET_KEY")
+    if not kid or not secret:
+        return {}, "keys not found in Streamlit secrets"
+    error = None
+    back = {s.replace("-", "."): s for s in syms}
+    names = list(back)
+    out = {}
+    for i in range(0, len(names), 100):
+        try:
+            r = requests.get(
+                "https://data.alpaca.markets/v2/stocks/snapshots",
+                params={"symbols": ",".join(names[i:i + 100]), "feed": "iex"},
+                headers={"APCA-API-KEY-ID": kid, "APCA-API-SECRET-KEY": secret},
+                timeout=15,
+            )
+            if r.status_code != 200:
+                error = f"HTTP {r.status_code}"
+                continue
+            for name, snap in r.json().items():
+                trade = (snap or {}).get("latestTrade") or {}
+                if name not in back or not trade.get("p"):
+                    continue
+                ts = pd.Timestamp(trade["t"]).tz_convert(ET)
+                if ts.date() == today and 240 <= ts.hour * 60 + ts.minute < 570:
+                    out[back[name]] = float(trade["p"])
+        except Exception as e:
+            error = type(e).__name__
+            continue
+    return out, error
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def get_premarket_quotes(stocks_tuple, today_iso):
+    """Single source for the table and both bar charts.
+    Returns (quotes, info). `today_iso` is part of the cache key on purpose."""
+    today = datetime.date.fromisoformat(today_iso)
+    session = previous_session(today)
+    syms = list(dict.fromkeys(list(stocks_tuple) + ["SPY"]))
+
+    massive, massive_error = {}, None
+    key = _secret("MASSIVE_API_KEY")
+    if key:
+        try:
+            massive = _massive_grouped_closes(session.isoformat(), key)
+        except Exception as e:
+            massive_error = str(e)[:80]
+    else:
+        massive_error = "MASSIVE_API_KEY missing"
+
+    yahoo = _yahoo_closes_on(syms, session)
+    prev, source, disputed = {}, {}, set()
+    for t in syms:
+        m, y = massive.get(t.replace("-", ".")), yahoo.get(t)
+        if m:
+            prev[t], source[t] = m, "Massive"
+            if y and abs(y / m - 1) * 100 > PREV_CLOSE_TOLERANCE_PCT:
+                disputed.add(t)
+        elif y:
+            prev[t], source[t] = y, "Yahoo"
+
+    fh_key = _secret("FINNHUB_API_KEY")
+    if fh_key:
+        missing = sorted((t for t in syms if t not in prev), key=lambda t: t != "SPY")
+        for t in missing[:FINNHUB_MAX_FALLBACK_CALLS]:
+            close = _finnhub_close_on(t, session, fh_key)
+            if close:
+                prev[t], source[t] = close, "Finnhub"
+
+    last = _yahoo_premarket(syms, today)
+    alpaca, alpaca_error = _alpaca_premarket(syms, today)
+    alpaca_filled = sum(t not in last for t in alpaca)
+    for t, price in alpaca.items():
+        if t not in last:
+            last[t] = price
+        elif abs(price / last[t] - 1) * 100 > PREMARKET_TOLERANCE_PCT:
+            disputed.add(t)
+
+    quotes = {}
+    for t in syms:
+        if t in prev and t in last:
+            quotes[t] = {"prev": prev[t], "last": last[t],
+                         "pct": (last[t] / prev[t] - 1) * 100,
+                         "disputed": t in disputed}
+
+    info = {
+        "session": session,
+        "sources": {s: sum(v == s for v in source.values()) for s in ("Massive", "Yahoo", "Finnhub")},
+        "no_baseline": [t for t in syms if t not in prev],
+        "yahoo_missing": sum(t not in yahoo for t in syms),
+        "disputed": sorted(disputed),
+        "massive_error": massive_error,
+        "alpaca_error": alpaca_error,
+        "alpaca_priced": len(alpaca),
+        "alpaca_filled": alpaca_filled,
+        "total": len(syms),
+    }
+    return quotes, info
+
+
+def _today_et():
+    return datetime.datetime.now(ET).date()
+
+
+def render_baseline_status(info):
+    used = ", ".join(f"{k} {v}" for k, v in info["sources"].items() if v) or "none"
+    st.caption(f"Baseline: close of {info['session']:%a %b %d} ({used}). "
+               f"Yahoo daily lacked it for {info['yahoo_missing']} of {info['total']} tickers.")
+    st.caption(f"Alpaca (IEX): priced {info['alpaca_priced']} of {info['total']} tickers, "
+               f"filled {info['alpaca_filled']} that Yahoo lacked.")
+    if info["alpaca_error"]:
+        st.warning(f"Alpaca problem: {info['alpaca_error']}.")
+    if info["massive_error"]:
+        st.warning(f"Massive cross-check unavailable ({info['massive_error']}).")
+    if info["no_baseline"]:
+        st.warning(f"Left out, no close for that date ({len(info['no_baseline'])}): "
+                   + ", ".join(info["no_baseline"][:25]))
+    if info["disputed"]:
+        st.warning("⚠️ Sources disagree: " + ", ".join(info["disputed"][:25]))
 
 
 # Liquidity filter for the catalyst tables (same as the KY Indicator):
@@ -1335,7 +1534,7 @@ def fetch_massive_catalysts(tickers_tuple):
 
     since = (datetime.datetime.utcnow() - datetime.timedelta(days=2)).strftime("%Y-%m-%d")
     out = {}
-    MAX_CALLS = 5
+    MAX_CALLS = 4  # 1 of the free 5/min is used by the grouped-daily close
 
     for i, t in enumerate(tickers_tuple):
         if i >= MAX_CALLS:
@@ -1430,8 +1629,8 @@ def fetch_alphavantage_catalysts(tickers_tuple):
 
     return {t: out.get(t, "No catalyst found") for t in tickers_tuple}
     
-@st.cache_data(ttl=3600)
-def compute_premarket_movers(stocks_tuple, relative_threshold=5.0):
+@st.cache_data(ttl=300)
+def compute_premarket_movers(stocks_tuple, today_iso, relative_threshold=5.0):
     """
     Flags tickers whose premarket move deviates from SPY's premarket move
     by at least `relative_threshold` percentage points. Using SPY as the
@@ -1441,31 +1640,24 @@ def compute_premarket_movers(stocks_tuple, relative_threshold=5.0):
     flagged, not the entire tape. Falls back to a flat % move if SPY data
     is unavailable for some reason.
     """
-    premarket_prices = fetch_premarket_prices(stocks_tuple)
-    prev_closes = fetch_previous_closes(stocks_tuple)
-    dollar_vol_m = fetch_avg_dollar_volume_m(stocks_tuple)
-
-    if not premarket_prices or not prev_closes:
+    quotes, _ = get_premarket_quotes(stocks_tuple, today_iso)
+    if not quotes:
         return pd.DataFrame()
-
-    spy_premarket = premarket_prices.get("SPY")
-    spy_prev = prev_closes.get("SPY")
-    spy_pct = None
-    if spy_premarket and spy_prev and spy_prev != 0:
-        spy_pct = (spy_premarket - spy_prev) / spy_prev * 100
+    dollar_vol_m = fetch_avg_dollar_volume_m(stocks_tuple)
+    spy_pct = quotes["SPY"]["pct"] if "SPY" in quotes else None
 
     rows = []
     for ticker in stocks_tuple:
-        pm_price = premarket_prices.get(ticker)
-        prev_close = prev_closes.get(ticker)
-        if pm_price is None or prev_close is None or prev_close == 0:
+        q = quotes.get(ticker)
+        if q is None:
             continue
+        prev_close = q["prev"]
 
         # Liquidity filter: price $20..$3000 and 50-day avg dollar volume >= $20M
         if not _passes_liquidity(prev_close, dollar_vol_m.get(ticker)):
             continue
 
-        pct_change = (pm_price - prev_close) / prev_close * 100
+        pct_change = q["pct"]
 
         if spy_pct is not None:
             qualifies = abs(pct_change - spy_pct) >= relative_threshold
@@ -1473,7 +1665,8 @@ def compute_premarket_movers(stocks_tuple, relative_threshold=5.0):
             qualifies = abs(pct_change) >= relative_threshold
 
         if qualifies:
-            rows.append({"Ticker": ticker, "% Change": round(pct_change, 2)})
+            rows.append({"Ticker": ticker, "% Change": round(pct_change, 2),
+                         "Disputed": q["disputed"]})
 
     if not rows:
         return pd.DataFrame()
@@ -1512,8 +1705,11 @@ def render_premarket_scanner():
         premarket_df = timed(
             "compute_premarket_movers",
             compute_premarket_movers,
-            tuple(KNOWN_STOCKS)
+            tuple(KNOWN_STOCKS),
+            _today_et().isoformat()
         )
+        _, info = get_premarket_quotes(tuple(KNOWN_STOCKS), _today_et().isoformat())
+    render_baseline_status(info)
 
     if premarket_df.empty:
         st.info("No significant premarket movers detected right now.")
@@ -1547,7 +1743,7 @@ def render_premarket_scanner():
         )
         rows_html += (
             f"<tr style='background-color:{bg};'>"
-            f"<td style='padding:4px 10px;font-weight:bold;color:#ffffff;vertical-align:top;'>{sym}</td>"
+            f"<td style='padding:4px 10px;font-weight:bold;color:#ffffff;vertical-align:top;'>{sym}{' ⚠️' if row['Disputed'] else ''}</td>"
             f"<td style='padding:4px 10px;text-align:right;color:{pct_color};font-weight:bold;vertical-align:top;'>{pct_str}</td>"
             f"<td style='padding:4px 10px;color:#cccccc;vertical-align:top;'>{catalyst_html}</td>"
             f"</tr>"
@@ -1741,41 +1937,10 @@ def render_postmarket_scanner():
 # ===================== END POST-MARKET SCANNER (additive) =====================
 
 
-@st.cache_data(ttl=300)
 def pm2_fetch_premarket_pct(stocks_tuple):
-    """{ticker: % move vs prior regular close} using the latest pre-9:30 ET print today.
-    Own fetch (not fetch_premarket_prices) because LIME_STOCKS already contains SPY and that
-    helper appends SPY again, which can make the SPY column ambiguous. Symbols are de-duplicated."""
-    syms = list(dict.fromkeys(stocks_tuple))
-    out = {}
-    try:
-        intra = yf_download_batched(syms, period="1d", interval="1m", prepost=True,
-                                    progress=False, auto_adjust=False)
-        daily = yf_download_batched(syms, period="5d", interval="1d",
-                                    progress=False, auto_adjust=False)
-    except Exception:
-        return out
-    if intra is None or intra.empty or daily is None or daily.empty:
-        return out
-
-    today_et = datetime.datetime.now(ZoneInfo("America/New_York")).date()
-    for t in syms:
-        try:
-            c = intra["Close"][t].dropna()
-            if c.empty:
-                continue
-            idx = c.index.tz_localize("UTC") if c.index.tz is None else c.index
-            et = idx.tz_convert("America/New_York")
-            mins = (et.hour * 60 + et.minute).to_numpy()
-            pre = c[[(m < 570 and d == today_et) for m, d in zip(mins, et.date)]]   # before 9:30 ET today
-            dc = daily["Close"][t].dropna()
-            dc = dc[[d.date() < today_et for d in dc.index]]                         # prior completed sessions only
-            if pre.empty or dc.empty:
-                continue
-            out[t] = (float(pre.iloc[-1]) / float(dc.iloc[-1]) - 1) * 100
-        except Exception:
-            continue
-    return out
+    """{ticker: % move vs the previous session's close}."""
+    quotes, _ = get_premarket_quotes(tuple(stocks_tuple), _today_et().isoformat())
+    return {t: quotes[t]["pct"] for t in stocks_tuple if t in quotes}
 
 @st.cache_data(ttl=300)
 def pm2_fetch_postmarket_pct(stocks_tuple):
@@ -1935,6 +2100,8 @@ with st.sidebar:
     if st.button("Refresh Deepvue Theme", use_container_width=True):
         # Clear the caches for BOTH functions so fresh data is requested
         download_lime_stocks_data.clear()
+        get_premarket_quotes.clear()
+        compute_premarket_movers.clear()
         st.toast("Cache cleared! Fetching real-time market data...", icon="🔄")
 
     if st.button("Refresh Deepvue Breadth", use_container_width=True):
@@ -2273,7 +2440,7 @@ if lime_perf_rows:
             f'<text x="{OPEN_PADDING + OPEN_LABEL_W // 2 + OPEN_BAR_MAX_PX // 2}" '
             f'y="{OPEN_PADDING + 12}" font-size="10" font-family="Source Sans Pro,sans-serif" '
             f'font-weight="700" fill="#888888" text-anchor="middle" letter-spacing="1">'
-            f'{"PRE-MARKET" if open_chart_is_premarket else "POST-MARKET" if open_chart_is_postmarket else "SINCE OPEN"} (NaN: {_nan_total_open})</text>'
+            f'{f"PRE-MARKET vs {previous_session(_today_et()):%b %d}" if open_chart_is_premarket else "POST-MARKET" if open_chart_is_postmarket else "SINCE OPEN"} (NaN: {_nan_total_open})</text>'
         )
 
         def open_row_y(i):
@@ -2335,4 +2502,3 @@ if lime_perf_rows:
             render_postmarket_scanner()
 else:
     st.info("No Lime Stocks performance data available.")
-
