@@ -1229,6 +1229,14 @@ def previous_session(day):
     return d
 
 
+def session_close_minute(day):
+    """Regular close in minutes after midnight ET: 13:00 on NYSE half days, else 16:00."""
+    half = (day.month, day.day) in ((7, 3), (12, 24))
+    if day.month == 11 and day.weekday() == 4 and 23 <= day.day <= 29:   # day after Thanksgiving
+        half = True
+    return 780 if half and is_trading_day(day) else 960
+
+
 def _secret(name):
     try:
         return st.secrets.get(name)
@@ -1291,30 +1299,70 @@ def _finnhub_close_on(sym, session, key):
 
 
 def _yahoo_premarket(syms, today):
-    """Last 1-min print between 04:00 and 09:30 ET *today*."""
+    """Last 1-min print between 04:00 and 09:30 ET *today*. If the 1-day request holds
+    nothing from today, ask once more with a 5-day range."""
     out = {}
-    try:
-        raw = yf_download_batched(syms, period="1d", interval="1m", prepost=True,
-                                  progress=False, auto_adjust=False)
-    except Exception:
-        return out
-    if raw is None or raw.empty:
-        return out
-    for t in syms:
+    for period in ("1d", "5d"):
         try:
-            c = raw["Close"][t].dropna()
-            if c.empty:
-                continue
-            idx = c.index.tz_localize("UTC") if c.index.tz is None else c.index
-            et = idx.tz_convert(ET)
-            keep = [d == today and 240 <= h * 60 + m < 570
-                    for d, h, m in zip(et.date, et.hour, et.minute)]
-            c = c[keep]
-            if not c.empty:
-                out[t] = float(c.iloc[-1])
+            raw = yf_download_batched(syms, period=period, interval="1m", prepost=True,
+                                      progress=False, auto_adjust=False)
         except Exception:
             continue
+        if raw is None or raw.empty:
+            continue
+        for t in syms:
+            try:
+                c = raw["Close"][t].dropna()
+                if c.empty:
+                    continue
+                idx = c.index.tz_localize("UTC") if c.index.tz is None else c.index
+                et = idx.tz_convert(ET)
+                keep = [d == today and 240 <= h * 60 + m < 570
+                        for d, h, m in zip(et.date, et.hour, et.minute)]
+                c = c[keep]
+                if not c.empty:
+                    out[t] = float(c.iloc[-1])
+            except Exception:
+                continue
+        if out:
+            break
     return out
+
+
+def _alpaca_sip_premarket(syms, today):
+    """All-exchange pre-market prices, about 15 minutes old (free plan limit).
+    15-min bars keep 500+ tickers to a few requests. Returns (prices, error)."""
+    kid, secret = _secret("ALPACA_API_KEY_ID"), _secret("ALPACA_API_SECRET_KEY")
+    if not kid or not secret:
+        return {}, "keys not found in Streamlit secrets"
+    start = datetime.datetime(today.year, today.month, today.day, 4, 0, tzinfo=ET)
+    end = min(datetime.datetime.now(ET) - datetime.timedelta(minutes=16),
+              start.replace(hour=9, minute=29))
+    if end <= start:
+        return {}, None
+    back = {s.replace("-", "."): s for s in syms}
+    names, out, error = list(back), {}, None
+    for i in range(0, len(names), 200):
+        params = {"symbols": ",".join(names[i:i + 200]), "timeframe": "15Min", "feed": "sip",
+                  "limit": 10000, "start": start.isoformat(), "end": end.isoformat()}
+        try:
+            for _ in range(5):
+                r = requests.get("https://data.alpaca.markets/v2/stocks/bars", params=params,
+                                 headers={"APCA-API-KEY-ID": kid, "APCA-API-SECRET-KEY": secret},
+                                 timeout=20)
+                if r.status_code != 200:
+                    error = f"HTTP {r.status_code}"
+                    break
+                j = r.json()
+                for name, bars in (j.get("bars") or {}).items():
+                    if name in back and bars:
+                        out[back[name]] = float(bars[-1]["c"])   # oldest first, so last wins
+                if not j.get("next_page_token"):
+                    break
+                params["page_token"] = j["next_page_token"]
+        except Exception as e:
+            error = type(e).__name__
+    return out, error
 
 
 def _alpaca_premarket(syms, today):
@@ -1390,7 +1438,13 @@ def get_premarket_quotes(stocks_tuple, today_iso):
 
     last = _yahoo_premarket(syms, today)
     alpaca, alpaca_error = _alpaca_premarket(syms, today)
-    alpaca_filled = sum(t not in last for t in alpaca)
+    price_source = dict.fromkeys(last, "Yahoo")
+    sip, sip_error = {}, None
+    if any(t not in last for t in syms):
+        sip, sip_error = _alpaca_sip_premarket([t for t in syms if t not in last], today)
+        last.update(sip)
+        price_source.update(dict.fromkeys(sip, "Alpaca 15-min delayed"))
+    price_source.update({t: "Alpaca IEX" for t in alpaca if t not in last})
     for t, price in alpaca.items():
         if t not in last:
             last[t] = price
@@ -1411,9 +1465,9 @@ def get_premarket_quotes(stocks_tuple, today_iso):
         "yahoo_missing": sum(t not in yahoo for t in syms),
         "disputed": sorted(disputed),
         "massive_error": massive_error,
-        "alpaca_error": alpaca_error,
-        "alpaca_priced": len(alpaca),
-        "alpaca_filled": alpaca_filled,
+        "alpaca_error": alpaca_error or sip_error,
+        "price_sources": {s: sum(v == s for v in price_source.values())
+                          for s in ("Yahoo", "Alpaca 15-min delayed", "Alpaca IEX")},
         "total": len(syms),
     }
     return quotes, info
@@ -1427,8 +1481,9 @@ def render_baseline_status(info):
     used = ", ".join(f"{k} {v}" for k, v in info["sources"].items() if v) or "none"
     st.caption(f"Baseline: close of {info['session']:%a %b %d} ({used}). "
                f"Yahoo daily lacked it for {info['yahoo_missing']} of {info['total']} tickers.")
-    st.caption(f"Alpaca (IEX): priced {info['alpaca_priced']} of {info['total']} tickers, "
-               f"filled {info['alpaca_filled']} that Yahoo lacked.")
+    priced = info["price_sources"]
+    st.caption(f"Pre-market prices for {sum(priced.values())} of {info['total']} tickers: "
+               + ", ".join(f"{k} {v}" for k, v in priced.items()) + ".")
     if info["alpaca_error"]:
         st.warning(f"Alpaca problem: {info['alpaca_error']}.")
     if info["massive_error"]:
@@ -1761,6 +1816,10 @@ def render_premarket_scanner():
     st.markdown(table_html, unsafe_allow_html=True)
 
 # ======================= POST-MARKET SCANNER (additive, independent) =======================
+POST_SPIKE_PCT = 1.0            # last bar further than this from the 5-bar median = stray print
+POST_ALPACA_TOLERANCE_PCT = 1.5  # Yahoo vs Alpaca at the same moment
+
+
 def pm2_in_post_window():
     """True Mon-Fri 16:00-20:00 ET (7am SGT = 19:00 EDT / 18:00 EST, always inside)."""
     now_et = datetime.datetime.now(ZoneInfo("America/New_York"))
@@ -1769,68 +1828,161 @@ def pm2_in_post_window():
     return 16 * 60 <= now_et.hour * 60 + now_et.minute < 20 * 60
 
 
-@st.cache_data(ttl=300)
-def pm2_fetch_snapshot(stocks_tuple):
-    """{ticker: {reg_close, last, ext_vol}} from 1-min bars incl. extended hours.
-    reg_close = last print before 16:00 ET, last = latest after-hours print."""
+def _table_post_window():
+    """True from the regular close (16:00, or 13:00 on half days) to 20:00 ET on trading days."""
+    now_et = datetime.datetime.now(ET)
+    if not is_trading_day(now_et.date()):
+        return False
+    return session_close_minute(now_et.date()) <= now_et.hour * 60 + now_et.minute < 20 * 60
+
+
+def _settled_price(bars):
+    """Latest price, unless it is a lone spike: then the median of the last 5 bars."""
+    last, mid = float(bars.iloc[-1]), float(bars.iloc[-5:].median())
+    return mid if abs(last / mid - 1) * 100 > POST_SPIKE_PCT else last
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def pm2_fetch_snapshot(stocks_tuple, today_iso):
+    """{ticker: {reg_close, last, ext_vol, bars}} for today's session only.
+    reg_close = official close from the daily bar (else the last regular 1-min bar)."""
+    today = datetime.date.fromisoformat(today_iso)
+    close_min = session_close_minute(today)
+    syms = list(dict.fromkeys(list(stocks_tuple) + ["SPY"]))
     try:
-        raw = yf_download_batched(
-            list(stocks_tuple) + ["SPY"],
-            period="1d", interval="1m", prepost=True,
-            progress=False, auto_adjust=False,
-        )
+        raw = yf_download_batched(syms, period="1d", interval="1m", prepost=True,
+                                  progress=False, auto_adjust=False)
     except Exception:
         return {}
     if raw is None or raw.empty:
         return {}
+    official = _yahoo_closes_on(syms, today)
 
     out = {}
-    for t in list(stocks_tuple) + ["SPY"]:
+    for t in syms:
         try:
             c = raw["Close"][t].dropna()
             if c.empty:
                 continue
             v = raw["Volume"][t].reindex(c.index).fillna(0)
             idx = c.index.tz_localize("UTC") if c.index.tz is None else c.index
-            et = idx.tz_convert("America/New_York")
-            mins = (et.hour * 60 + et.minute).to_numpy()
-            reg = c[(mins >= 570) & (mins < 960)]
-            ext = c[mins >= 960]
+            c.index = v.index = idx.tz_convert(ET)
+            is_today = c.index.date == today
+            mins = (c.index.hour * 60 + c.index.minute).to_numpy()
+            reg = c[is_today & (mins >= 570) & (mins < close_min)]
+            after = is_today & (mins >= close_min)
+            ext = c[after]
             if reg.empty or ext.empty:
                 continue
-            out[t] = {
-                "reg_close": float(reg.iloc[-1]),
-                "last": float(ext.iloc[-1]),
-                "ext_vol": float(v[mins >= 960].sum()),
-            }
+            reg_close = float(reg.iloc[-1])
+            daily = official.get(t)
+            if daily and abs(daily / reg_close - 1) * 100 <= 3:
+                reg_close = daily
+            out[t] = {"reg_close": reg_close, "last": _settled_price(ext),
+                      "ext_vol": float(v[after].sum()), "bars": ext}
         except Exception:
             continue
     return out
 
 
+@st.cache_data(ttl=300, show_spinner=False)
+def _alpaca_post_bars(syms_tuple, today_iso):
+    """After-close 1-min bars from all US exchanges. The free plan allows this once
+    the data is 15 minutes old. Returns ({ticker: Series}, cutoff, error)."""
+    kid, secret = _secret("ALPACA_API_KEY_ID"), _secret("ALPACA_API_SECRET_KEY")
+    if not kid or not secret:
+        return {}, None, "keys not found in Streamlit secrets"
+    today = datetime.date.fromisoformat(today_iso)
+    m = session_close_minute(today)
+    start = datetime.datetime(today.year, today.month, today.day, m // 60, m % 60, tzinfo=ET)
+    cutoff = datetime.datetime.now(ET) - datetime.timedelta(minutes=16)
+    if cutoff <= start:
+        return {}, None, "no data yet (free feed is 15 minutes behind)"
+    back = {s.replace("-", "."): s for s in syms_tuple}
+    params = {"symbols": ",".join(back), "timeframe": "1Min", "feed": "sip", "limit": 10000,
+              "start": start.isoformat(), "end": cutoff.isoformat()}
+    got = {}
+    try:
+        for _ in range(10):
+            r = requests.get("https://data.alpaca.markets/v2/stocks/bars", params=params,
+                             headers={"APCA-API-KEY-ID": kid, "APCA-API-SECRET-KEY": secret},
+                             timeout=20)
+            if r.status_code != 200:
+                return {}, None, f"HTTP {r.status_code}"
+            j = r.json()
+            for name, bars in (j.get("bars") or {}).items():
+                got.setdefault(name, []).extend(bars)
+            if not j.get("next_page_token"):
+                break
+            params["page_token"] = j["next_page_token"]
+        else:
+            return {}, None, "too many pages"
+    except Exception as e:
+        return {}, None, type(e).__name__
+    out = {back[n]: pd.Series([float(b["c"]) for b in bars],
+                              index=pd.DatetimeIndex([b["t"] for b in bars]).tz_convert(ET))
+           for n, bars in got.items() if n in back and bars}
+    return out, cutoff, None
+
+
+def pm2_verify(snap, syms, today_iso):
+    """Check `syms` against Alpaca. Returns ({ticker: {pct, status}}, corrections, error)
+    where status is 'ok', 'corrected' or 'unconfirmed'."""
+    syms = tuple(t for t in syms if t in snap)
+    if not syms:
+        return {}, [], None
+    alp, cutoff, error = _alpaca_post_bars(syms, today_iso)
+    out, corrections = {}, []
+    for t in syms:
+        s = snap[t]
+        pct = (s["last"] / s["reg_close"] - 1) * 100
+        status = "unconfirmed"
+        if t in alp:
+            a = _settled_price(alp[t])
+            # Compare at the same moment, so news newer than Alpaca's delay is not "wrong".
+            y = s["bars"][s["bars"].index <= cutoff]
+            if not y.empty:
+                if abs(_settled_price(y) / a - 1) * 100 <= POST_ALPACA_TOLERANCE_PCT:
+                    status = "ok"
+                else:
+                    fixed = (a / s["reg_close"] - 1) * 100
+                    corrections.append(f"{t} (Yahoo {pct:+.2f}%, Alpaca {fixed:+.2f}%)")
+                    pct, status = fixed, "corrected"
+        out[t] = {"pct": pct, "status": status}
+    return out, corrections, error
+
+
 def pm2_compute_movers(stocks_tuple, relative_threshold=3.0, min_ext_volume=50_000):
-    """Move vs today's 4pm close, relative to SPY's after-hours move.
-    Thresholds are starting guesses - tune after a few runs."""
-    snap = pm2_fetch_snapshot(stocks_tuple)
+    """Move vs today's regular close, relative to SPY's after-hours move.
+    Returns (table, info). Thresholds are starting guesses - tune after a few runs."""
+    today_iso = _today_et().isoformat()
+    snap = pm2_fetch_snapshot(stocks_tuple, today_iso)
+    info = {"corrections": [], "error": None, "checked": 0, "confirmed": 0}
     if not snap:
-        return pd.DataFrame()
+        return pd.DataFrame(), info
     dollar_vol_m = fetch_avg_dollar_volume_m(stocks_tuple)
     spy = snap.get("SPY")
-    spy_pct = ((spy["last"] / spy["reg_close"] - 1) * 100) if spy and spy["reg_close"] else None
+    spy_pct = (spy["last"] / spy["reg_close"] - 1) * 100 if spy else 0.0
 
-    rows = []
-    for t in stocks_tuple:
-        s = snap.get(t)
-        # Liquidity filter: price $20..$3000 and 50-day avg dollar volume >= $20M
-        if not s or not _passes_liquidity(s["reg_close"], dollar_vol_m.get(t)):
-            continue
-        pct = (s["last"] / s["reg_close"] - 1) * 100
-        move = abs(pct - spy_pct) if spy_pct is not None else abs(pct)
-        if move >= relative_threshold and s["ext_vol"] >= min_ext_volume:
-            rows.append({"Ticker": t, "% Change": round(pct, 2), "Ext Vol": int(s["ext_vol"])})
+    def is_mover(pct):
+        return abs(pct - spy_pct) >= relative_threshold
+
+    candidates = [
+        t for t in dict.fromkeys(stocks_tuple) if t in snap
+        and _passes_liquidity(snap[t]["reg_close"], dollar_vol_m.get(t))
+        and snap[t]["ext_vol"] >= min_ext_volume
+        and is_mover((snap[t]["last"] / snap[t]["reg_close"] - 1) * 100)
+    ]
+    checked, info["corrections"], info["error"] = pm2_verify(snap, candidates, today_iso)
+    info["checked"] = len(checked)
+    info["confirmed"] = sum(q["status"] == "ok" for q in checked.values())
+    rows = [{"Ticker": t, "% Change": round(q["pct"], 2) + 0.0,
+             "Ext Vol": int(snap[t]["ext_vol"]), "Status": q["status"]}
+            for t, q in checked.items() if is_mover(q["pct"])]
     if not rows:
-        return pd.DataFrame()
-    return pd.DataFrame(rows).sort_values("% Change", key=abs, ascending=False).reset_index(drop=True)
+        return pd.DataFrame(), info
+    return (pd.DataFrame(rows).sort_values("% Change", key=abs, ascending=False)
+            .reset_index(drop=True)), info
 
 
 @st.cache_data(ttl=1800)
@@ -1886,12 +2038,20 @@ def pm2_fetch_latest_headline(ticker):
 
 def render_postmarket_scanner():
     """Draws nothing outside 16:00-20:00 ET, so it never clashes with the premarket panel."""
-    if not pm2_in_post_window():
+    if not _table_post_window():
         return
 
-    st.markdown("**Post-market movers (vs 4pm close)**")
+    close_txt = "1pm" if session_close_minute(_today_et()) == 780 else "4pm"
+    st.markdown(f"**Post-market movers (vs {close_txt} close)**")
     with st.spinner("Scanning post-market movers..."):
-        df = timed("pm2_compute_movers", pm2_compute_movers, tuple(KNOWN_STOCKS))
+        df, info = timed("pm2_compute_movers", pm2_compute_movers, tuple(KNOWN_STOCKS))
+    if info["checked"]:
+        st.caption(f"Alpaca confirmed {info['confirmed']} of {info['checked']} candidate movers. "
+                   "⚠️ = not confirmed or corrected.")
+    if info["error"]:
+        st.warning(f"Alpaca check unavailable: {info['error']}.")
+    if info["corrections"]:
+        st.warning("Yahoo price replaced: " + ", ".join(info["corrections"][:25]))
 
     if df.empty:
         st.info("No significant post-market movers detected right now.")
@@ -1916,7 +2076,7 @@ def render_postmarket_scanner():
             cat_html = (f"<b style='color:#FFD166;'>📅 Earnings ({earnings[sym]})</b>") + cat_html
         rows_html += (
             f"<tr style='background-color:{bg};'>"
-            f"<td style='padding:4px 10px;font-weight:bold;color:#ffffff;vertical-align:top;'>{sym}</td>"
+            f"<td style='padding:4px 10px;font-weight:bold;color:#ffffff;vertical-align:top;'>{sym}{'' if row['Status'] == 'ok' else ' ⚠️'}</td>"
             f"<td style='padding:4px 10px;text-align:right;color:{pct_color};font-weight:bold;vertical-align:top;'>{pct_str}</td>"
             f"<td style='padding:4px 10px;text-align:right;color:#cccccc;vertical-align:top;'>{int(row['Ext Vol']):,}</td>"
             f"<td style='padding:4px 10px;color:#cccccc;vertical-align:top;'>{cat_html}</td>"
@@ -1927,7 +2087,7 @@ def render_postmarket_scanner():
         "<table style='width:100%;border-collapse:collapse;font-size:13px;'>"
         "<thead><tr style='background-color:#1f77b4;color:white;'>"
         "<th style='padding:4px 10px;text-align:left;'>Ticker</th>"
-        "<th style='padding:4px 10px;text-align:right;'>% vs 4pm</th>"
+        f"<th style='padding:4px 10px;text-align:right;'>% vs {close_txt}</th>"
         "<th style='padding:4px 10px;text-align:right;'>AH Vol</th>"
         "<th style='padding:4px 10px;text-align:left;'>Catalyst</th>"
         "</tr></thead>"
@@ -2102,6 +2262,8 @@ with st.sidebar:
         download_lime_stocks_data.clear()
         get_premarket_quotes.clear()
         compute_premarket_movers.clear()
+        pm2_fetch_snapshot.clear()
+        _alpaca_post_bars.clear()
         st.toast("Cache cleared! Fetching real-time market data...", icon="🔄")
 
     if st.button("Refresh Deepvue Breadth", use_container_width=True):
